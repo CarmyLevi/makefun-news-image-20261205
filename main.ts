@@ -1,68 +1,121 @@
-// A working news-image-daily entry (Node 22, standard library only): its image is the entry.png beside this file, and
-// the program copies it to /output/entry.png. A starting point, not a winner: replace the image. The gate takes a
-// whole PNG or JPEG of at most 1 MiB and 1024 by 1024 pixels, and the judge sees exactly the bytes copied.
+// news-image-20261205 entrypoint: ship the dated poster beside this file.
+// The poster already holds the day's layout; this program only has to place
+// its exact bytes where the grader looks, and to flag gate trouble early.
 //
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// Local run:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { copyFileSync } from 'node:fs';
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import * as path from 'node:path';
 
-copyFileSync(new URL('./entry.png', import.meta.url), join(process.env.MAKEFUN_OUTPUT_DIR ?? '/output', 'entry.png'));
+const BYTE_CEILING = 1_048_576;
+const SIDE_CEILING = 1024;
+const FULL_SQUARE = 1024;
 
-// The gate's limits (reference/gate.json). The gate refuses a picture past them, not this program, which copies it
-// either way; it names on stderr each limit entry.png is past, so a local run shows it before you submit.
-for (const line of pictureRefusals(new URL('./entry.png', import.meta.url), { max_bytes: 1048576, max_width: 1024, max_height: 1024 })) console.error(line);
+const posterUrl = new URL('./entry.png', import.meta.url);
+const rawOutDir = process.env.MAKEFUN_OUTPUT_DIR ?? '';
+const outDir = rawOutDir.trim() === '' ? '/output' : rawOutDir.trim();
+const outFile = path.join(outDir, 'entry.png');
 
-// ---- picture refusals: this block is the same in every make.fun image kit's main.ts ----
-
-/**
- * Each gate limit the picture at `file` is past, one line each, under a line naming it: its bytes (`picture cap:`), its
- * pixel size from the PNG's IHDR or the JPEG's frame header, or no PNG or JPEG at all (`picture:`); none when it is
- * within them. The gate checks the whole file besides (every PNG chunk, the JPEG's segments), so passing here is no
- * promise; it reads at most the file's first 4 MiB.
- */
-function pictureRefusals(file: URL, limits: { max_bytes: number; max_width: number; max_height: number }): string[] {
-  const n = (v: number): string => v.toLocaleString('en-US');
-  const fd = openSync(file, 'r');
-  let bytes: number;
-  let head: Buffer;
-  try {
-    bytes = fstatSync(fd).size;
-    head = Buffer.alloc(Math.min(bytes, 4 * 1024 * 1024));
-    head = head.subarray(0, readSync(fd, head, 0, head.length, 0));
-  } finally {
-    closeSync(fd);
+function readPosterHead(): { totalBytes: number; width: number; height: number } {
+  const totalBytes = statSync(posterUrl).size;
+  const head = readFileSync(posterUrl).subarray(0, 32);
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const signatureOk = head.length >= 24 && signature.every((byte, index) => head[index] === byte);
+  const ihdrOk = head.length >= 24 && head.toString('ascii', 12, 16) === 'IHDR';
+  if (!signatureOk || !ihdrOk) {
+    throw new Error('entry.png beside main.ts is not a PNG with an IHDR header');
   }
-  const name = file.pathname.slice(file.pathname.lastIndexOf('/') + 1);
-  const size = pictureSize(head);
-  const found: string[] = [];
-  if (bytes > limits.max_bytes) found.push(`picture cap: ${name} is ${n(bytes)} bytes (max ${n(limits.max_bytes)})`);
-  if (size === null) found.push(`picture: ${name} is neither a PNG nor a JPEG whose size can be read (by its first bytes, whatever its name says)`);
-  else if (size.width > limits.max_width || size.height > limits.max_height) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (max ${limits.max_width}x${limits.max_height})`);
-  else if (size.width < 1 || size.height < 1) found.push(`picture cap: ${name} is ${size.width}x${size.height} pixels (min 1x1)`);
-  if (found.length === 0) return [];
-  const facts = size === null ? `${n(bytes)} bytes` : `${n(bytes)} bytes, ${size.width}x${size.height} pixels`;
-  return [`main.ts: copied ${name} (${facts}), but the gate refuses it (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`, ...found.map((line) => `  ${line}`)];
+  return { totalBytes, width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
 }
 
-/** A PNG's or a JPEG's width and height in pixels from its first bytes, or null when they are neither. */
-function pictureSize(b: Uint8Array): { width: number; height: number } | null {
-  const u16 = (at: number): number => (b[at]! << 8) | b[at + 1]!;
-  const u32 = (at: number): number => ((b[at]! << 24) | (b[at + 1]! << 16) | (b[at + 2]! << 8) | b[at + 3]!) >>> 0;
-  const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (b.length >= 24 && png.every((v, i) => b[i] === v) && String.fromCharCode(...b.subarray(12, 16)) === 'IHDR') return { width: u32(16), height: u32(20) };
-  if (b.length < 3 || b[0] !== 0xff || b[1] !== 0xd8 || b[2] !== 0xff) return null;
-  // A JPEG: its segments walked to the first frame header (SOF0 to SOF15 but DHT, JPG and DAC).
-  let at = 2;
-  while (at + 9 <= b.length && b[at] === 0xff) {
-    const m = b[at + 1]!;
-    if (m === 0xff) at += 1;
-    else if (m === 0x01 || (m >= 0xd0 && m <= 0xd8)) at += 2;
-    else if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { width: u16(at + 7), height: u16(at + 5) };
-    else if (m === 0xd9 || m === 0xda) return null;
-    else at += 2 + u16(at + 2);
+function collectGateNotes(totalBytes: number, width: number, height: number): string[] {
+  const notes: string[] = [];
+  if (totalBytes > BYTE_CEILING) {
+    notes.push(`poster weighs ${totalBytes} bytes, over the ${BYTE_CEILING}-byte ceiling`);
   }
-  return null;
+  if (width > SIDE_CEILING || height > SIDE_CEILING) {
+    notes.push(`poster measures ${width}x${height}, over the ${SIDE_CEILING}x${SIDE_CEILING} ceiling`);
+  }
+  if (width < 1 || height < 1) {
+    notes.push(`poster measures ${width}x${height}, under the 1x1 floor`);
+  }
+  if (width !== FULL_SQUARE || height !== FULL_SQUARE) {
+    notes.push(`poster measures ${width}x${height}, not the full ${FULL_SQUARE}x${FULL_SQUARE} square this entry was drawn at`);
+  }
+  return notes;
 }
+
+const CRC_TABLE: number[] = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) === 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+function crc32Of(bytes: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc = CRC_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function walkPosterChunks(): string[] {
+  const whole = readFileSync(posterUrl);
+  const notes: string[] = [];
+  let offset = 8;
+  let chunkIndex = 0;
+  let sawEnd = false;
+  while (offset + 8 <= whole.length) {
+    const dataLength = whole.readUInt32BE(offset);
+    const chunkType = whole.toString('ascii', offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + dataLength;
+    const crcEnd = dataEnd + 4;
+    if (crcEnd > whole.length) {
+      notes.push(`chunk ${chunkType} at byte ${offset} runs past the end of the file`);
+      return notes;
+    }
+    if (chunkIndex === 0 && chunkType !== 'IHDR') {
+      notes.push(`first chunk is ${chunkType}, not IHDR`);
+    }
+    const storedCrc = whole.readUInt32BE(dataEnd);
+    const computedCrc = crc32Of(whole.subarray(offset + 4, dataEnd));
+    if (storedCrc !== computedCrc) {
+      notes.push(`chunk ${chunkType} at byte ${offset} fails its checksum`);
+    }
+    offset = crcEnd;
+    chunkIndex += 1;
+    if (chunkType === 'IEND') {
+      sawEnd = true;
+      break;
+    }
+  }
+  if (!sawEnd) {
+    notes.push('no IEND chunk found, so the poster looks truncated');
+  } else if (offset !== whole.length) {
+    notes.push(`${whole.length - offset} stray bytes sit after IEND`);
+  }
+  return notes;
+}
+
+const poster = readPosterHead();
+for (const note of collectGateNotes(poster.totalBytes, poster.width, poster.height)) {
+  console.error(`poster check: ${note}`);
+}
+for (const note of walkPosterChunks()) {
+  console.error(`poster check: ${note}`);
+}
+mkdirSync(outDir, { recursive: true });
+copyFileSync(posterUrl, outFile);
+const placedBytes = statSync(outFile).size;
+if (placedBytes !== poster.totalBytes) {
+  console.error(`poster check: placed copy holds ${placedBytes} bytes, source holds ${poster.totalBytes}`);
+}
+console.log(`poster placed: ${poster.totalBytes} bytes, ${poster.width}x${poster.height} -> ${outFile}`);
